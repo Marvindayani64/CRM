@@ -106,6 +106,7 @@ async function upsertOrder(
     const order = await Orders.create({
       shopifyGid: mapped.shopifyGid,
       shopifyOrderId: mapped.shopifyOrderId,
+      shopifyCustomerId: mapped.shopifyCustomerId,
       orderNumber: mapped.orderNumber,
       storeId,
       customerName: mapped.customerName,
@@ -122,6 +123,8 @@ async function upsertOrder(
       paymentStatus: mapped.paymentStatus,
       refundStatus: mapped.refundStatus,
       totalAmount: mapped.totalAmount,
+      currencyCode: mapped.currencyCode,
+      shopifyFulfillmentStatus: mapped.shopifyFulfillmentStatus,
       status: mapInitialStatus(node),
       cancelReason: mapped.cancelReason,
       cancelledAt: mapped.cancelledAt,
@@ -154,6 +157,7 @@ async function upsertOrder(
       $set: {
         shopifyGid: mapped.shopifyGid,
         shopifyOrderId: mapped.shopifyOrderId,
+        shopifyCustomerId: mapped.shopifyCustomerId,
         orderNumber: mapped.orderNumber,
         customerName: mapped.customerName,
         customerPhone: mapped.customerPhone,
@@ -168,6 +172,8 @@ async function upsertOrder(
         paymentStatus: mapped.paymentStatus,
         refundStatus: mapped.refundStatus,
         totalAmount: mapped.totalAmount,
+        currencyCode: mapped.currencyCode,
+        shopifyFulfillmentStatus: mapped.shopifyFulfillmentStatus,
         cancelReason: mapped.cancelReason,
         cancelledAt: mapped.cancelledAt,
         addressComplete: mapped.addressComplete,

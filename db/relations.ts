@@ -38,6 +38,17 @@ export function attachRelations(): void {
     foreignField: "storeId",
   });
 
+  /**
+   * The store's Shiprocket account. Populating this never exposes credentials:
+   * `email` and `passwordEnc` are `select: false` on the integration schema.
+   */
+  storeSchema.virtual("shiprocket", {
+    ref: "ShiprocketIntegration",
+    localField: "_id",
+    foreignField: "storeId",
+    justOne: true,
+  });
+
   /* --------------------------------- Orders -------------------------------- */
 
   orderSchema.virtual("store", {

@@ -25,6 +25,11 @@ export type UserRef = Pick<User, "id" | "name" | "avatarColor" | "role">;
 
 /** An order with the relations the orders table and drawer always request. */
 export type OrderRow = Order & {
+  /**
+   * Total Shopify orders this customer has placed at this store. `null` when
+   * the order carries no Shopify customer id, so it cannot be attributed.
+   */
+  customerOrderCount?: number | null;
   store: Store;
   assignedTo: UserRef | null;
   items: OrderItem[];

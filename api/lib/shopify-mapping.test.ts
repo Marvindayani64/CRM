@@ -432,3 +432,39 @@ describe("phone and state sourcing", () => {
     expect(mapOrder(order({ shippingAddress: { ...base, province: null, provinceCode: "RJ" } })).state).toBe("RJ");
   });
 });
+
+/**
+ * Fields the recurring-customer report depends on. The Shopify customer id is
+ * the grouping key, so losing it silently would make every customer look like a
+ * one-off order.
+ */
+describe("customer identity and Shopify status fields", () => {
+  it("carries the Shopify customer GID through", () => {
+    expect(mapOrder(order()).shopifyCustomerId).toBe("gid://shopify/Customer/77");
+  });
+
+  it("is null when Shopify recorded no customer", () => {
+    expect(mapOrder(order({ customer: null })).shopifyCustomerId).toBeNull();
+  });
+
+  it("keeps the currency and Shopify's own fulfillment status", () => {
+    const m = mapOrder(order());
+    expect(m.currencyCode).toBe("INR");
+    expect(m.shopifyFulfillmentStatus).toBe("UNFULFILLED");
+    expect(mapOrder(order({ displayFulfillmentStatus: "PARTIALLY_FULFILLED" })).shopifyFulfillmentStatus)
+      .toBe("PARTIALLY_FULFILLED");
+  });
+
+  it("falls back to the money bag currency when the order has none", () => {
+    const m = mapOrder(order({ currencyCode: null }));
+    expect(m.currencyCode).toBe("INR");
+  });
+
+  it("leaves currency and fulfillment null rather than inventing them", () => {
+    const m = mapOrder(
+      order({ currencyCode: null, displayFulfillmentStatus: null, totalPriceSet: { shopMoney: { amount: "10" } } }),
+    );
+    expect(m.currencyCode).toBeNull();
+    expect(m.shopifyFulfillmentStatus).toBeNull();
+  });
+});

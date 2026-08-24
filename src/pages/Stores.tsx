@@ -1,12 +1,12 @@
 import { useState } from "react";
-import { useNavigate } from "react-router";
-import { Plus, RefreshCw, RotateCcw, Loader2, Store as StoreIcon, Pencil, Power, Eye } from "lucide-react";
+import { Plus, Loader2, Store as StoreIcon, Pencil, Power } from "lucide-react";
 import { toast } from "sonner";
 import { trpc } from "@/providers/trpc";
 import { useAuth } from "@/lib/auth";
 import { can } from "@/lib/permissions";
 import { inr, timeAgo } from "@/lib/format";
 import { PageHeader } from "@/components/Shared";
+import { ShiprocketSettings } from "@/components/ShiprocketSettings";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -23,11 +23,12 @@ const COLOR_CHOICES = ["#e11d48", "#7c3aed", "#0891b2", "#059669", "#d97706", "#
 
 export default function Stores() {
   const { user } = useAuth();
-  const navigate = useNavigate();
   const utils = trpc.useUtils();
   const list = trpc.stores.list.useQuery();
   const [addOpen, setAddOpen] = useState(false);
-  const [editStore, setEditStore] = useState<{ id: number; name: string; logoColor: string } | null>(null);
+  const [editStore, setEditStore] = useState<
+    { id: number; name: string; logoColor: string; apiKeyMasked: string | null } | null
+  >(null);
   const [editToken, setEditToken] = useState("");
   const [toggleStore, setToggleStore] = useState<{ id: number; name: string; status: string } | null>(null);
 
@@ -37,28 +38,26 @@ export default function Stores() {
   const [accessToken, setAccessToken] = useState("");
   const [color, setColor] = useState(COLOR_CHOICES[0]);
 
+  /**
+   * Clear the connect form. Called when the dialog opens and when it closes, so
+   * a half-finished or failed attempt never leaves a stale domain or token
+   * sitting in the fields next time it is opened.
+   */
+  const resetAddForm = () => {
+    setName("");
+    setDomain("");
+    setAccessToken("");
+    setColor(COLOR_CHOICES[0]);
+  };
+
   const invalidate = () => { list.refetch(); utils.dashboard.invalidate(); };
 
-  const sync = trpc.stores.syncNow.useMutation({
-    onSuccess: (r) => {
-      const parts = [`${r.imported} new`, `${r.updated} updated`];
-      if (r.needsInfo) parts.push(`${r.needsInfo} need info`);
-      if (r.skipped) parts.push(`${r.skipped} skipped`);
-      toast.success(`Synced from ${r.shopDomain} — ${parts.join(", ")}`, {
-        description: r.truncated
-          ? "Page limit reached — run Sync Now again to fetch the remaining orders."
-          : undefined,
-      });
-    },
-    onError: (e) => toast.error("Shopify sync failed", { description: e.message }),
-    onSettled: invalidate,
-  });
   const create = trpc.stores.create.useMutation({
     onSuccess: (store) => {
       toast.success(`Connected to ${store?.shopName ?? store?.domain}`, {
         description: "Verified with the Shopify Admin API.",
       });
-      setAddOpen(false); setName(""); setDomain(""); setAccessToken("");
+      setAddOpen(false); resetAddForm();
       invalidate();
     },
     onError: (e) => toast.error("Could not connect store", { description: e.message }),
@@ -80,7 +79,7 @@ export default function Stores() {
     <div className="p-6">
       <PageHeader title="Shopify Stores" subtitle="Connect and manage stores — add unlimited stores as the business grows">
         {user && can(user.role, "manageStores") && (
-          <Button className="bg-indigo-600 hover:bg-indigo-700" onClick={() => setAddOpen(true)}>
+          <Button className="bg-indigo-600 hover:bg-indigo-700" onClick={() => { resetAddForm(); setAddOpen(true); }}>
             <Plus className="mr-1.5 h-4 w-4" /> Add Shopify Store
           </Button>
         )}
@@ -135,27 +134,12 @@ export default function Stores() {
             )}
 
             <div className="mt-3 flex flex-wrap gap-1.5">
-              {user && can(user.role, "shipOrders") && (
-                <Button size="sm" variant="outline" className="h-8 text-xs" disabled={sync.isPending || s.status !== "connected"}
-                  onClick={() => sync.mutate({ id: s.id, full: false })}>
-                  {sync.isPending ? <Loader2 className="mr-1 h-3.5 w-3.5 animate-spin" /> : <RefreshCw className="mr-1 h-3.5 w-3.5" />}
-                  Sync Now
-                </Button>
-              )}
-              {user && can(user.role, "shipOrders") && (
-                <Button size="sm" variant="outline" className="h-8 text-xs" disabled={sync.isPending || s.status !== "connected"}
-                  title="Re-read this store's entire order history, ignoring the last-synced marker"
-                  onClick={() => sync.mutate({ id: s.id, full: true })}>
-                  <RotateCcw className="mr-1 h-3.5 w-3.5" />
-                  Re-sync all
-                </Button>
-              )}
-              <Button size="sm" variant="outline" className="h-8 text-xs" onClick={() => navigate("/orders/new")}>
-                <Eye className="mr-1 h-3.5 w-3.5" /> Orders
-              </Button>
               {user && can(user.role, "manageStores") && (
                 <Button size="sm" variant="outline" className="h-8 text-xs"
-                  onClick={() => { setEditToken(""); setEditStore({ id: s.id, name: s.name, logoColor: s.logoColor }); }}>
+                  onClick={() => {
+                    setEditToken("");
+                    setEditStore({ id: s.id, name: s.name, logoColor: s.logoColor, apiKeyMasked: s.apiKeyMasked ?? null });
+                  }}>
                   <Pencil className="mr-1 h-3.5 w-3.5" /> Settings
                 </Button>
               )}
@@ -177,22 +161,56 @@ export default function Stores() {
       </div>
 
       {/* Add store */}
-      <Dialog open={addOpen} onOpenChange={setAddOpen}>
+      <Dialog open={addOpen} onOpenChange={(open) => { setAddOpen(open); if (!open) resetAddForm(); }}>
         <DialogContent>
           <DialogHeader><DialogTitle>Connect Shopify Store</DialogTitle></DialogHeader>
           <div className="space-y-3">
             <div className="space-y-1.5">
               <Label>Store name</Label>
-              <Input value={name} onChange={(e) => setName(e.target.value)} placeholder="e.g. Ethnic Elegance" />
+              <Input
+                value={name}
+                onChange={(e) => setName(e.target.value)}
+                placeholder="e.g. Ethnic Elegance"
+                name="crm-store-label"
+                autoComplete="off"
+              />
             </div>
             <div className="space-y-1.5">
               <Label>Shopify domain</Label>
-              <Input value={domain} onChange={(e) => setDomain(e.target.value)} placeholder="your-store.myshopify.com" />
+              {/*
+                Chrome treats "text field followed by password field" as a login
+                form and autofills both, painting saved values over inputs React
+                has already cleared. `autoComplete="off"` alone is ignored, so
+                the field is also given a non-credential name and the password
+                manager opt-out attributes.
+              */}
+              <Input
+                value={domain}
+                onChange={(e) => setDomain(e.target.value)}
+                placeholder="your-store.myshopify.com"
+                name="crm-shop-domain"
+                autoComplete="off"
+                autoCorrect="off"
+                spellCheck={false}
+                data-1p-ignore
+                data-lpignore="true"
+              />
               <p className="text-[11px] text-slate-400">The permanent .myshopify.com domain of the store.</p>
             </div>
             <div className="space-y-1.5">
               <Label>Admin API access token</Label>
-              <Input value={accessToken} onChange={(e) => setAccessToken(e.target.value)} placeholder="shpat_…" type="password" autoComplete="off" />
+              <Input
+                value={accessToken}
+                onChange={(e) => setAccessToken(e.target.value)}
+                placeholder="shpat_…"
+                type="password"
+                name="crm-shop-token"
+                /* Chrome ignores "off" on password inputs but honours this. */
+                autoComplete="new-password"
+                spellCheck={false}
+                data-1p-ignore
+                data-lpignore="true"
+              />
               <p className="text-[11px] text-slate-400">
                 Encrypted on the server with AES-256-GCM and never sent back to the browser —
                 only the last 4 characters are shown. Needs the <span className="font-mono">read_orders</span> scope.
@@ -231,12 +249,36 @@ export default function Stores() {
                 <Label>Store name</Label>
                 <Input value={editStore.name} onChange={(e) => setEditStore({ ...editStore, name: e.target.value })} />
               </div>
+              {/*
+                The token is optional for a store that already has one: blank
+                means "keep the saved token", and the mutation below sends
+                `undefined` rather than an empty string so it is never
+                overwritten. A store with no saved token has nothing to keep, so
+                there the field is required — matching `stores.update`.
+              */}
               <div className="space-y-1.5">
-                <Label>Replace Admin API token (optional)</Label>
-                <Input value={editToken} onChange={(e) => setEditToken(e.target.value)}
-                  placeholder="shpat_… — leave blank to keep the current token" type="password" autoComplete="off" />
+                <Label>
+                  {editStore.apiKeyMasked
+                    ? "Replace Admin API token (optional)"
+                    : "Admin API token (required)"}
+                </Label>
+                <Input
+                  value={editToken}
+                  onChange={(e) => setEditToken(e.target.value)}
+                  placeholder={editStore.apiKeyMasked
+                    ? "shpat_… — leave blank to keep the current token"
+                    : "shpat_…"}
+                  type="password"
+                  name="crm-shop-token-replace"
+                  autoComplete="new-password"
+                  spellCheck={false}
+                  data-1p-ignore
+                  data-lpignore="true"
+                />
                 <p className="text-[11px] text-slate-400">
-                  Use this after rotating or revoking a token. It is verified with Shopify before being saved.
+                  {editStore.apiKeyMasked
+                    ? "Use this after rotating or revoking a token. It is verified with Shopify before being saved."
+                    : "This store has no token saved, so Shopify operations are unavailable until you add one. It is verified with Shopify before being saved."}
                 </p>
               </div>
               <div className="space-y-1.5">
@@ -249,10 +291,14 @@ export default function Stores() {
                   ))}
                 </div>
               </div>
+
+              {/* This store's own Shiprocket account — see ShiprocketSettings. */}
+              <ShiprocketSettings storeId={editStore.id} />
             </div>
           )}
           <DialogFooter>
-            <Button disabled={update.isPending}
+            <Button
+              disabled={update.isPending || (!editStore?.apiKeyMasked && !editToken.trim())}
               onClick={() => editStore && update.mutate({
                 id: editStore.id,
                 name: editStore.name,

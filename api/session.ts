@@ -2,9 +2,10 @@ import { createHmac, randomBytes, scryptSync, timingSafeEqual } from "crypto";
 import "./queries/connection";
 import { Users, toApi } from "@db/models";
 import type { User } from "@db/schema";
+import { env } from "./lib/env";
 
-const SECRET = process.env.SESSION_SECRET || "salwar-crm-session-secret-v1";
-const TOKEN_TTL_MS = 7 * 24 * 60 * 60 * 1000; // 7 days
+const SECRET = env.sessionSecret;
+const TOKEN_TTL_MS = env.sessionTtlDays * 24 * 60 * 60 * 1000;
 
 /* ------------------------------ Passwords --------------------------------- */
 

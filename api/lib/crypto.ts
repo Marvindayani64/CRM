@@ -81,3 +81,17 @@ export function maskSecret(plaintext: string): string {
   const tail = plaintext.slice(-4);
   return `shpat_••••${tail}`;
 }
+
+/**
+ * The only representation of a login email that may reach the browser. Keeps
+ * the first two characters and the domain so an admin can tell which account is
+ * configured — `api@example.com` → `ap••••@example.com` — without publishing
+ * half a credential pair.
+ */
+export function maskEmail(email: string): string {
+  const at = email.lastIndexOf("@");
+  if (at <= 0) return "••••";
+  const local = email.slice(0, at);
+  const domain = email.slice(at);
+  return `${local.slice(0, 2)}••••${domain}`;
+}

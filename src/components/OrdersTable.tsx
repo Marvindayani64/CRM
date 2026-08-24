@@ -1,5 +1,5 @@
 import { useMemo, useState } from "react";
-import { Search, Truck, UserPlus, Loader2, RotateCcw } from "lucide-react";
+import { Search, Truck, UserPlus, Loader2, RotateCcw, RefreshCw } from "lucide-react";
 import { toast } from "sonner";
 import { trpc } from "@/providers/trpc";
 import { useAuth } from "@/lib/auth";
@@ -11,15 +11,15 @@ import OrderDrawer from "@/components/OrderDrawer";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Checkbox } from "@/components/ui/checkbox";
+import { Label } from "@/components/ui/label";
 import {
   Select, SelectContent, SelectItem, SelectTrigger, SelectValue,
 } from "@/components/ui/select";
 import {
   Table, TableBody, TableCell, TableHead, TableHeader, TableRow,
 } from "@/components/ui/table";
-import { cn } from "@/lib/utils";
 
-export type Scope = "new" | "fulfilled" | "cancelled";
+export type Scope = "new" | "fulfilled" | "handed_over" | "cancelled";
 
 const STATUS_OPTIONS: OrderStatusKey[] = [
   "new", "processing", "shipment_created", "fulfilled", "manifested", "scanned", "completed", "cancelled",
@@ -43,12 +43,23 @@ export default function OrdersTable({ scope }: { scope: Scope }) {
   const [drawerId, setDrawerId] = useState<number | null>(null);
 
   const stores = trpc.stores.list.useQuery();
+  /**
+   * There is no "all stores" view any more, so a store is always in effect:
+   * whichever the user picked, otherwise the first one. Deriving it rather than
+   * syncing it into state avoids a setState-in-effect on first load.
+   */
+  const selectedStoreId =
+    storeId ??
+    // Prefer a Shopify-connected store so the default view is one that can
+    // actually sync; fall back to the first store when none are connected.
+    (stores.data?.find((s) => s.status === "connected") ?? stores.data?.[0])?.id;
+  const selectedStore = stores.data?.find((s) => s.id === selectedStoreId);
   const directory = trpc.users.directory.useQuery();
   const couriers = trpc.manifests.couriers.useQuery();
 
   const input = useMemo(() => ({
     scope,
-    storeId,
+    storeId: selectedStoreId,
     search: search || undefined,
     paymentStatus: payment === "all" ? undefined : (payment as "paid" | "pending" | "cod"),
     status: status === "all" ? undefined : (status as OrderStatusKey),
@@ -60,9 +71,9 @@ export default function OrdersTable({ scope }: { scope: Scope }) {
     sort: sort as "date_desc" | "date_asc" | "amount_desc" | "amount_asc",
     page,
     pageSize,
-  }), [scope, storeId, search, payment, status, assigned, courier, from, to, sort, page, pageSize]);
+  }), [scope, selectedStoreId, search, payment, status, assigned, courier, from, to, sort, page, pageSize]);
 
-  const list = trpc.orders.list.useQuery(input);
+  const list = trpc.orders.list.useQuery(input, { enabled: selectedStoreId !== undefined });
   const rows = list.data?.rows ?? [];
   const total = list.data?.total ?? 0;
   const totalPages = list.data?.totalPages ?? 1;
@@ -86,8 +97,28 @@ export default function OrdersTable({ scope }: { scope: Scope }) {
   };
 
   const ship = trpc.orders.ship.useMutation({
-    onSuccess: (r) => { toast.success(`AWB ${r.awb} · ${r.courier}`); invalidate(); },
+    onSuccess: (r) => {
+      // An AWB means a courier is booked; without one nothing is moving yet.
+      if (r.awb) {
+        toast.success(`AWB ${r.awb}`, { description: r.courier ?? undefined });
+      } else {
+        toast.warning(`Sent to Shiprocket — order ${r.shiprocketOrderId}`, {
+          description: "No AWB assigned yet. Press Ship again to retry.",
+        });
+      }
+      invalidate();
+    },
     onError: (e) => { toast.error(e.message, { description: "Order unchanged — retry from order details." }); invalidate(); },
+  });
+  /** Pull orders from Shopify for the store currently in view. */
+  const sync = trpc.stores.syncNow.useMutation({
+    onSuccess: (r) => {
+      // One consistent line every time, including when nothing was imported.
+      toast.success(`Sync completed — ${r.imported} new order(s) imported`);
+      utils.stores.invalidate();
+      invalidate();
+    },
+    onError: (e) => toast.error("Shopify sync failed", { description: e.message }),
   });
   const assign = trpc.orders.assign.useMutation({
     onSuccess: (r) => { toast.success(`${r.count} order(s) assigned`); setSelected(new Set()); invalidate(); },
@@ -103,7 +134,15 @@ export default function OrdersTable({ scope }: { scope: Scope }) {
     setSelected(next);
   };
 
-  const showShipmentCols = scope === "fulfilled";
+  // Courier and AWB exist from the moment an order ships, so both post-ship
+  // lists show them.
+  const showShipmentCols = scope === "fulfilled" || scope === "handed_over";
+  /*
+   * Manifest/Scan only mean something once an order has been scanned. On the
+   * "Ready to Manifest" list every row is by definition still pending, so the
+   * two columns would carry no information there.
+   */
+  const showManifestCols = scope === "handed_over";
   const showCancelCols = scope === "cancelled";
   /**
    * New Orders are all pre-fulfilment, so the status column adds little and the
@@ -114,23 +153,67 @@ export default function OrdersTable({ scope }: { scope: Scope }) {
 
   return (
     <div>
-      {/* Store tabs */}
-      <div className="mb-4 flex flex-wrap gap-1.5">
-        <Button size="sm" variant={storeId === undefined ? "default" : "outline"}
-          className={cn("h-8 text-xs", storeId === undefined && "bg-indigo-600 hover:bg-indigo-700")}
-          onClick={() => onFilter(setStoreId)(undefined)}>
-          All Stores
-        </Button>
-        {stores.data?.map((s) => (
-          <Button key={s.id} size="sm" variant={storeId === s.id ? "default" : "outline"}
-            className={cn("h-8 gap-1.5 text-xs", storeId === s.id && "bg-indigo-600 hover:bg-indigo-700")}
-            onClick={() => onFilter(setStoreId)(s.id)}>
-            <span className="flex h-4 w-4 items-center justify-center rounded text-[8px] font-bold text-white" style={{ backgroundColor: s.logoColor }}>
-              {s.name.split(" ").map((w) => w[0]).slice(0, 2).join("")}
-            </span>
-            {s.name}
-          </Button>
-        ))}
+      {/* Store picker + sync for the selected store */}
+      <div className="mb-4 flex flex-wrap items-center gap-2">
+        <Label className="text-xs font-medium text-slate-600">Store</Label>
+        <Select
+          value={selectedStoreId !== undefined ? String(selectedStoreId) : ""}
+          onValueChange={(v) => onFilter(setStoreId)(Number(v))}
+          disabled={!stores.data?.length}
+        >
+          <SelectTrigger className="h-8 w-60 text-xs">
+            <SelectValue placeholder="Select a store" />
+          </SelectTrigger>
+          {/*
+            `position="popper"` drops the list below the trigger. The shadcn
+            default is "item-aligned", which centres the selected option over
+            the trigger and so covers the field.
+          */}
+          <SelectContent position="popper" align="start" sideOffset={4}>
+            {stores.data?.map((s) => (
+              <SelectItem key={s.id} value={String(s.id)}>
+                <span className="flex items-center gap-2">
+                  <span
+                    className="flex h-4 w-4 shrink-0 items-center justify-center rounded text-[8px] font-bold text-white"
+                    style={{ backgroundColor: s.logoColor }}
+                  >
+                    {s.name.split(" ").map((w) => w[0]).slice(0, 2).join("")}
+                  </span>
+                  {s.name}
+                  {s.status !== "connected" && (
+                    <span className="text-[10px] uppercase text-slate-400">{s.status}</span>
+                  )}
+                </span>
+              </SelectItem>
+            ))}
+          </SelectContent>
+        </Select>
+        {stores.data?.length === 0 && (
+          <p className="text-xs text-slate-400">No stores connected yet — add one under Shopify Stores.</p>
+        )}
+
+        {/* Syncing pulls in *new* orders, so it belongs on New Orders only. */}
+        {scope === "new" && selectedStore && user && can(user.role, "shipOrders") && (
+          <>
+            <Button
+              size="sm"
+              variant="outline"
+              className="h-8 text-xs"
+              disabled={sync.isPending || selectedStore.status !== "connected"}
+              title={
+                selectedStore.status !== "connected"
+                  ? `${selectedStore.name} is not connected to Shopify — connect it under Shopify Stores first`
+                  : `Pull new and updated orders from ${selectedStore.domain}`
+              }
+              onClick={() => sync.mutate({ id: selectedStore.id, full: false })}
+            >
+              {sync.isPending
+                ? <Loader2 className="mr-1 h-3.5 w-3.5 animate-spin" />
+                : <RefreshCw className="mr-1 h-3.5 w-3.5" />}
+              {sync.isPending ? "Syncing…" : "Sync from Shopify"}
+            </Button>
+          </>
+        )}
       </div>
 
       {/* Filter bar */}
@@ -227,8 +310,9 @@ export default function OrdersTable({ scope }: { scope: Scope }) {
               <TableHead className="text-xs whitespace-nowrap">Order ID</TableHead>
               <TableHead className="text-xs whitespace-nowrap">Store</TableHead>
               <TableHead className="text-xs whitespace-nowrap">Date</TableHead>
-              <TableHead className="text-xs w-1/2">Customer</TableHead>
-              <TableHead className="text-xs w-1/2">Product</TableHead>
+              <TableHead className="whitespace-nowrap text-xs">Customer</TableHead>
+              <TableHead className="w-full text-center text-xs">Product</TableHead>
+              <TableHead className="whitespace-nowrap text-xs">Recurring</TableHead>
               <TableHead className="text-xs whitespace-nowrap">Qty</TableHead>
               <TableHead className="text-xs whitespace-nowrap text-right">Value</TableHead>
               <TableHead className="text-xs whitespace-nowrap">Payment</TableHead>
@@ -236,6 +320,10 @@ export default function OrdersTable({ scope }: { scope: Scope }) {
                 <>
                   <TableHead className="text-xs">Courier</TableHead>
                   <TableHead className="text-xs">AWB</TableHead>
+                </>
+              )}
+              {showManifestCols && (
+                <>
                   <TableHead className="text-xs">Manifest</TableHead>
                   <TableHead className="text-xs">Scan</TableHead>
                 </>
@@ -292,9 +380,23 @@ export default function OrdersTable({ scope }: { scope: Scope }) {
                     <p className="text-xs font-medium">{o.customerName}</p>
                     <p className="text-[11px] text-slate-400">{o.customerPhone}</p>
                   </TableCell>
-                  <TableCell className="max-w-0">
+                  <TableCell className="max-w-0 text-center">
                     <p className="truncate text-xs">{firstItem?.productName}{o.items.length > 1 ? ` +${o.items.length - 1}` : ""}</p>
                     <p className="truncate font-mono text-[10px] text-slate-400">{firstItem?.sku} · {firstItem?.size}</p>
+                  </TableCell>
+                  <TableCell>
+                    {o.customerOrderCount && o.customerOrderCount > 1 ? (
+                      <span
+                        title={`This customer has placed ${o.customerOrderCount} Shopify orders at ${o.store.name}`}
+                        className="whitespace-nowrap rounded border border-emerald-200 bg-emerald-50 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-700"
+                      >
+                        Repeat · {o.customerOrderCount}
+                      </span>
+                    ) : (
+                      <span className="text-[11px] text-slate-400">
+                        {o.customerOrderCount ? "First order" : "—"}
+                      </span>
+                    )}
                   </TableCell>
                   <TableCell className="text-xs">{o.items.reduce((s, i) => s + i.quantity, 0)}</TableCell>
                   <TableCell className="text-right text-xs font-semibold">{inr(o.totalAmount)}</TableCell>
@@ -303,6 +405,10 @@ export default function OrdersTable({ scope }: { scope: Scope }) {
                     <>
                       <TableCell className="text-xs">{o.shipment?.courier ?? "—"}</TableCell>
                       <TableCell className="font-mono text-[11px]">{o.shipment?.awb ?? "—"}</TableCell>
+                    </>
+                  )}
+                  {showManifestCols && (
+                    <>
                       <TableCell><MiniBadge label={ms.manifest} tone={ms.manifest === "Pending" ? "warn" : ms.manifest === "—" ? "muted" : "ok"} /></TableCell>
                       <TableCell><MiniBadge label={ms.scan} tone={ms.scan === "Pending" ? "warn" : ms.scan === "—" ? "muted" : "ok"} /></TableCell>
                     </>

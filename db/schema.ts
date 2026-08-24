@@ -37,6 +37,12 @@ export const SHIPMENT_STATUSES = [
   "delivered",
 ] as const;
 export const MANIFEST_STATUSES = ["open", "closed"] as const;
+/** Whether a courier pickup has been booked for a shipment. */
+export const PICKUP_STATUSES = ["not_requested", "scheduled"] as const;
+/** Whether Shiprocket has produced a manifest document covering a shipment. */
+export const SHIPMENT_MANIFEST_STATUSES = ["not_generated", "generated"] as const;
+/** Whether a store's Shiprocket account is available for shipping. */
+export const SHIPROCKET_INTEGRATION_STATUSES = ["active", "disabled"] as const;
 
 export type Role = (typeof ROLES)[number];
 export type OrderStatus = (typeof ORDER_STATUSES)[number];
@@ -44,6 +50,9 @@ export type PaymentStatus = (typeof PAYMENT_STATUSES)[number];
 export type RefundStatus = (typeof REFUND_STATUSES)[number];
 export type ShipmentStatus = (typeof SHIPMENT_STATUSES)[number];
 export type ManifestStatus = (typeof MANIFEST_STATUSES)[number];
+export type PickupStatus = (typeof PICKUP_STATUSES)[number];
+export type ShipmentManifestStatus = (typeof SHIPMENT_MANIFEST_STATUSES)[number];
+export type ShiprocketIntegrationStatus = (typeof SHIPROCKET_INTEGRATION_STATUSES)[number];
 
 /**
  * Shared options. Each schema declares `_id: { type: Number }` itself, which
@@ -149,6 +158,12 @@ export const orderSchema = new Schema<OrderDoc>(
     shopifyGid: { type: String, maxlength: 128, default: null },
     orderNumber: { type: String, required: true, maxlength: 32 },
     storeId: { type: Number, required: true, ref: "Store" },
+    /**
+     * Shopify's customer GID. The identity used to group repeat customers —
+     * name and phone are not stable enough to group on. Null for orders that
+     * predate this field or that Shopify recorded with no customer.
+     */
+    shopifyCustomerId: { type: String, maxlength: 128, default: null },
     customerName: { type: String, default: "", maxlength: 255 },
     // Address and phone are intentionally NOT `required`: Mongoose rejects an
     // empty string for a required String, and real Shopify orders can legitimately
@@ -168,6 +183,10 @@ export const orderSchema = new Schema<OrderDoc>(
     paymentStatus: { type: String, enum: PAYMENT_STATUSES, required: true, default: "paid" },
     refundStatus: { type: String, enum: REFUND_STATUSES, required: true, default: "none" },
     totalAmount: { type: Number, required: true },
+    /** Shopify's currency for the order, e.g. "INR". */
+    currencyCode: { type: String, maxlength: 8, default: null },
+    /** Shopify's own fulfillment status, kept verbatim (FULFILLED, UNFULFILLED, …). */
+    shopifyFulfillmentStatus: { type: String, maxlength: 32, default: null },
     status: { type: String, enum: ORDER_STATUSES, required: true, default: "new" },
     assignedToId: { type: Number, default: null, ref: "User" },
     assignedAt: { type: Date, default: null },
@@ -209,6 +228,11 @@ orderSchema.index(
   },
 );
 orderSchema.index({ addressComplete: 1 }, { name: "orders_address_complete_idx" });
+/** Grouping key for the repeat-customer report. */
+orderSchema.index(
+  { storeId: 1, shopifyCustomerId: 1 },
+  { name: "orders_store_customer_idx" },
+);
 orderSchema.index({ status: 1 }, { name: "orders_status_idx" });
 orderSchema.index({ storeId: 1 }, { name: "orders_store_idx" });
 orderSchema.index({ assignedToId: 1 }, { name: "orders_assigned_idx" });
@@ -224,6 +248,7 @@ export type Order = {
   shopifyGid: string | null;
   orderNumber: string;
   storeId: number;
+  shopifyCustomerId: string | null;
   customerName: string;
   customerPhone: string;
   customerEmail: string | null;
@@ -238,6 +263,8 @@ export type Order = {
   paymentStatus: PaymentStatus;
   refundStatus: RefundStatus;
   totalAmount: number;
+  currencyCode: string | null;
+  shopifyFulfillmentStatus: string | null;
   status: OrderStatus;
   assignedToId: number | null;
   assignedAt: Date | null;
@@ -286,12 +313,51 @@ export const shipmentSchema = new Schema<ShipmentDoc>(
   {
     _id: { type: Number },
     orderId: { type: Number, required: true, unique: true, ref: "Order" },
-    shiprocketShipmentId: { type: String, required: true, maxlength: 64 },
+    /*
+     * Every Shiprocket-issued value below is nullable and stays null until
+     * Shiprocket actually issues it. A shipment row is created as soon as Ship
+     * is pressed so the attempt count and last error have somewhere to live,
+     * which means a row can legitimately exist with no ids at all (the create
+     * call failed), or with ids but no AWB (the order exists at Shiprocket but
+     * no courier is assigned yet — that is `courier/assign/awb`, Phase 3).
+     *
+     * These were previously `required`, which forced the old simulator to write
+     * placeholders like `PENDING-42`. Nothing is invented here.
+     */
+    shiprocketShipmentId: { type: String, maxlength: 64, default: null },
     shiprocketOrderId: { type: String, maxlength: 64, default: null },
-    awb: { type: String, required: true, maxlength: 64, unique: true },
-    courier: { type: String, required: true, maxlength: 128 },
+    awb: { type: String, maxlength: 64, default: null },
+    /** Shiprocket's `courier_company_id` — the id `courier/assign/awb` accepts. */
+    courierId: { type: String, maxlength: 32, default: null },
+    /** Shiprocket's `courier_name`, e.g. "Delhivery Surface". */
+    courier: { type: String, maxlength: 128, default: null },
+    /** When a courier was actually booked. Null while awaiting an AWB. */
+    awbAssignedAt: { type: Date, default: null },
     trackingUrl: { type: String, maxlength: 512, default: null },
     labelUrl: { type: String, maxlength: 512, default: null },
+    invoiceUrl: { type: String, maxlength: 512, default: null },
+    /** The Shiprocket manifest PDF covering this shipment, once generated. */
+    manifestUrl: { type: String, maxlength: 512, default: null },
+    manifestStatus: {
+      type: String,
+      enum: SHIPMENT_MANIFEST_STATUSES,
+      required: true,
+      default: "not_generated",
+    },
+    /** Whether a courier pickup has been booked with Shiprocket. */
+    pickupStatus: {
+      type: String,
+      enum: PICKUP_STATUSES,
+      required: true,
+      default: "not_requested",
+    },
+    /** Kept as Shiprocket returns it — the format is theirs, not ours. */
+    pickupScheduledDate: { type: String, maxlength: 64, default: null },
+    pickupTokenNumber: { type: String, maxlength: 64, default: null },
+    /** Last time tracking was refreshed from the courier. */
+    lastTrackedAt: { type: Date, default: null },
+    /** Courier's expected delivery date, verbatim from Shiprocket. */
+    expectedDelivery: { type: String, maxlength: 64, default: null },
     shipmentStatus: {
       type: String,
       enum: SHIPMENT_STATUSES,
@@ -304,21 +370,116 @@ export const shipmentSchema = new Schema<ShipmentDoc>(
   },
   { ...base, collection: "shipments" },
 );
-shipmentSchema.index({ awb: 1 }, { name: "shipments_awb_idx" });
+/**
+ * Partial so uniqueness applies only to real AWBs: every shipment awaiting one
+ * holds `null`, and a plain unique index would permit just one of them. Same
+ * pattern as `orders_store_gid_idx`.
+ */
+shipmentSchema.index(
+  { awb: 1 },
+  {
+    name: "shipments_awb_idx",
+    unique: true,
+    partialFilterExpression: { awb: { $type: "string" } },
+  },
+);
 
 export type Shipment = {
   id: number;
   orderId: number;
-  shiprocketShipmentId: string;
+  shiprocketShipmentId: string | null;
   shiprocketOrderId: string | null;
-  awb: string;
-  courier: string;
+  awb: string | null;
+  courierId: string | null;
+  courier: string | null;
+  awbAssignedAt: Date | null;
   trackingUrl: string | null;
   labelUrl: string | null;
+  invoiceUrl: string | null;
+  manifestUrl: string | null;
+  manifestStatus: ShipmentManifestStatus;
+  pickupStatus: PickupStatus;
+  pickupScheduledDate: string | null;
+  pickupTokenNumber: string | null;
+  lastTrackedAt: Date | null;
+  expectedDelivery: string | null;
   shipmentStatus: ShipmentStatus;
   lastError: string | null;
   attemptCount: number;
   createdAt: Date;
+};
+
+/* -------------------------- Shiprocket integrations ----------------------- */
+
+/**
+ * One Shiprocket account per CRM store.
+ *
+ * Each connected Shopify store ships from its own Shiprocket account, so the
+ * credentials live here — keyed by `storeId` — rather than in environment
+ * variables. An order's `storeId` is what selects the account used to ship it,
+ * which makes it impossible for store A's order to be shipped on store B's
+ * account.
+ *
+ * `email` and `passwordEnc` are both `select: false`, exactly like the Shopify
+ * `accessTokenEnc`: they are absent from every query result unless a caller
+ * explicitly asks for them, so they cannot reach the client by accident. The
+ * password is AES-256-GCM encrypted at rest (see `api/lib/crypto.ts`);
+ * `emailMasked` is the only form of the login the browser ever sees.
+ */
+export const shiprocketIntegrationSchema = new Schema<ShiprocketIntegrationDoc>(
+  {
+    _id: { type: Number },
+    storeId: { type: Number, required: true, unique: true, ref: "Store" },
+    email: { type: String, required: true, maxlength: 320, select: false },
+    /** e.g. `ap••••@example.com` — safe to display. */
+    emailMasked: { type: String, required: true, maxlength: 320 },
+    passwordEnc: { type: String, required: true, select: false },
+    /**
+     * Nickname of a pickup address registered in *this* Shiprocket account
+     * (Settings → Company → Pickup Addresses). Store A's "Ahmedabad Warehouse"
+     * has no meaning in store B's account, which is exactly why it is stored
+     * per integration.
+     *
+     * Never typed in: it is read back from the account when connecting, so the
+     * saved value is always one Shiprocket accepts as `pickup_location`.
+     */
+    pickupLocation: { type: String, required: true, maxlength: 128 },
+    /**
+     * Pincode of that address, as Shiprocket reported it. Only the courier
+     * serviceability lookup needs it, and Shiprocket does not always have one
+     * on file — hence nullable.
+     */
+    pickupPincode: { type: String, maxlength: 16, default: null },
+    status: {
+      type: String,
+      enum: SHIPROCKET_INTEGRATION_STATUSES,
+      required: true,
+      default: "active",
+    },
+    /** Last time these credentials were proven against Shiprocket's login API. */
+    lastVerifiedAt: { type: Date, default: null },
+    lastError: { type: String, maxlength: 500, default: null },
+    createdAt: { type: Date, required: true, default: () => new Date() },
+    updatedAt: { type: Date, required: true, default: () => new Date() },
+  },
+  { ...base, collection: "shiprocket_integrations" },
+);
+
+export type ShiprocketIntegration = {
+  id: number;
+  storeId: number;
+  /** `select: false` — server-side only, never serialised to the client. */
+  email?: string;
+  emailMasked: string;
+  /** `select: false` and encrypted — server-side only. */
+  passwordEnc?: string;
+  pickupLocation: string;
+  pickupPincode: string | null;
+  status: ShiprocketIntegrationStatus;
+  lastVerifiedAt: Date | null;
+  lastError: string | null;
+  createdAt: Date;
+  updatedAt: Date;
 };
 
 /* -------------------------------- Manifests ------------------------------- */
@@ -329,6 +490,25 @@ export const manifestSchema = new Schema<ManifestDoc>(
     manifestNumber: { type: String, required: true, maxlength: 32, unique: true },
     courier: { type: String, required: true, maxlength: 128 },
     status: { type: String, enum: MANIFEST_STATUSES, required: true, default: "open" },
+    /**
+     * The manifest PDFs Shiprocket produced when this manifest was closed.
+     *
+     * An array because a manifest can hold orders from several stores, and each
+     * store ships on its own Shiprocket account — `manifests/generate` is
+     * per-account, so a cross-store manifest yields one document per account.
+     * Empty for manifests closed before the Shiprocket integration, and for
+     * those whose shipments had no Shiprocket shipment id.
+     */
+    manifestDocuments: {
+      type: [
+        {
+          _id: false,
+          storeId: { type: Number, required: true },
+          url: { type: String, required: true, maxlength: 512 },
+        },
+      ],
+      default: [],
+    },
     createdById: { type: Number, default: null, ref: "User" },
     createdAt: { type: Date, required: true, default: () => new Date() },
     closedAt: { type: Date, default: null },
@@ -341,6 +521,7 @@ export type Manifest = {
   manifestNumber: string;
   courier: string;
   status: ManifestStatus;
+  manifestDocuments: Array<{ storeId: number; url: string }>;
   createdById: number | null;
   createdAt: Date;
   closedAt: Date | null;
@@ -447,6 +628,7 @@ export type StoreDoc = Stored<Store>;
 export type OrderDoc = Stored<Order>;
 export type OrderItemDoc = Stored<OrderItem>;
 export type ShipmentDoc = Stored<Shipment>;
+export type ShiprocketIntegrationDoc = Stored<ShiprocketIntegration>;
 export type ManifestDoc = Stored<Manifest>;
 export type ManifestItemDoc = Stored<ManifestItem>;
 export type CommentDoc = Stored<Comment>;

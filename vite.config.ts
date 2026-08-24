@@ -3,6 +3,7 @@ import path from "path"
 const __dirname = import.meta.dirname
 import react from "@vitejs/plugin-react"
 import { defineConfig } from "vite"
+import "dotenv/config"
 import { inspectAttr } from 'kimi-plugin-inspect-react'
 
 // https://vite.dev/config/
@@ -11,7 +12,8 @@ export default defineConfig({
     devServer({ entry: "api/boot.ts", exclude: [/^\/(?!api\/).*$/] }),
     inspectAttr(), react()],
   server: {
-    port: 3000,
+    // Same PORT the production server uses — see api/lib/env.ts.
+    port: Number(process.env.PORT) || 3000,
   },
   resolve: {
     alias: {

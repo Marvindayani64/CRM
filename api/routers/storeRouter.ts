@@ -54,7 +54,24 @@ function toTrpcError(e: unknown): TRPCError {
 const accessTokenInput = z
   .string()
   .trim()
-  .min(10, "That does not look like an Admin API access token");
+  .min(10, "That does not look like an Admin API access token — paste the shpat_… value from the store admin");
+
+/**
+ * The token field on an *existing* store: blank means "keep the saved token".
+ *
+ * An empty string is normalised to `undefined` before validation, so leaving
+ * the field alone is a no-op rather than a length error — and, crucially, never
+ * writes an empty token over a working one.
+ */
+const optionalAccessTokenInput = z
+  .string()
+  .trim()
+  .optional()
+  .refine((v) => v === undefined || v === "" || v.length >= 10, {
+    message:
+      "That does not look like an Admin API access token — paste the shpat_… value from the store admin",
+  })
+  .transform((v) => (v ? v : undefined));
 
 /** Validate + normalise a shop domain, or throw a helpful error. */
 function requireShopDomain(raw: string): string {
@@ -116,10 +133,13 @@ export const storeRouter = router({
   create: roleProc("admin", "manager")
     .input(
       z.object({
-        name: z.string().trim().min(2),
-        domain: z.string().trim().min(3),
+        name: z.string().trim().min(2, "Enter a name for this store"),
+        domain: z.string().trim().min(3, "Enter the store's .myshopify.com domain"),
         accessToken: accessTokenInput,
-        logoColor: z.string().regex(/^#[0-9a-fA-F]{6}$/).default("#0ea5e9"),
+        logoColor: z
+          .string()
+          .regex(/^#[0-9a-fA-F]{6}$/, "Pick a store colour")
+          .default("#0ea5e9"),
       }),
     )
     .mutation(async ({ ctx, input }) => {
@@ -178,15 +198,31 @@ export const storeRouter = router({
     .input(
       z.object({
         id: z.number(),
-        name: z.string().trim().min(2),
-        logoColor: z.string().regex(/^#[0-9a-fA-F]{6}$/),
+        name: z.string().trim().min(2, "Enter a name for this store"),
+        logoColor: z.string().regex(/^#[0-9a-fA-F]{6}$/, "Pick a store colour"),
         /** Optional: supply a fresh token to re-authenticate a broken store. */
-        accessToken: accessTokenInput.optional(),
+        accessToken: optionalAccessTokenInput,
       }),
     )
     .mutation(async ({ ctx, input }) => {
-      const store = await Stores.findById(input.id).lean();
+      // `+accessTokenEnc` only to test for presence — the value is never read
+      // here and never returned.
+      const store = await Stores.findById(input.id).select("+accessTokenEnc").lean();
       if (!store) throw new TRPCError({ code: "NOT_FOUND", message: "Store not found" });
+
+      /*
+       * A store that already has a token may be edited without re-entering it:
+       * the field is left blank and the stored token is untouched. A store with
+       * no token has nothing to keep, so one must be supplied — saving would
+       * otherwise leave a store that cannot talk to Shopify at all.
+       */
+      if (!input.accessToken && !store.accessTokenEnc) {
+        throw new TRPCError({
+          code: "BAD_REQUEST",
+          message:
+            "This store has no Shopify Admin API token saved. Paste a valid token to reconnect it.",
+        });
+      }
 
       const set: Record<string, unknown> = { name: input.name, logoColor: input.logoColor };
 

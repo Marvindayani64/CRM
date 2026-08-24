@@ -14,7 +14,14 @@ import {
 import type { OrderDetail, OrderRow } from "@db/rows";
 import type { ActivityLog, Order } from "@db/schema";
 import { logActivity } from "../helpers";
-import { simulateShiprocketShipment } from "../simulate";
+import { ShiprocketError } from "../lib/shiprocket";
+import {
+  fetchInvoice,
+  fetchLabel,
+  refreshTracking,
+  serviceableCouriers,
+  shipOrder,
+} from "../queries/shiprocketShipping";
 import { missingShippingFields, type ShippingField } from "../lib/shopify-mapping";
 
 /** Human labels for the fields Shiprocket requires. */
@@ -30,8 +37,36 @@ const SHIPPING_FIELD_LABELS: Record<ShippingField, string> = {
 /** Plain Mongo query object — avoids Mongoose's very expensive FilterQuery<> generic. */
 type MongoFilter = Record<string, unknown>;
 
+/** Fetch an order for a Shiprocket action, or 404. */
+async function loadOrder(id: number): Promise<Order> {
+  const doc = await Orders.findById(id).lean();
+  if (!doc) throw new TRPCError({ code: "NOT_FOUND", message: "Order not found" });
+  return toApi<Order>(doc);
+}
 
-const scopeEnum = z.enum(["new", "fulfilled", "cancelled", "all"]);
+/**
+ * Convert a `ShiprocketError` into a tRPC error the UI can display.
+ *
+ * Only `error.message` crosses this boundary, and those messages are written
+ * for operators — no token, credential or Authorization header ever appears in
+ * one, so nothing sensitive can reach the browser through here.
+ */
+async function runShiprocket<T>(fn: () => Promise<T>): Promise<T> {
+  try {
+    return await fn();
+  } catch (e) {
+    if (e instanceof ShiprocketError) {
+      throw new TRPCError({
+        code: e.code === "not_configured" ? "PRECONDITION_FAILED" : "BAD_REQUEST",
+        message: e.message,
+      });
+    }
+    throw e;
+  }
+}
+
+
+const scopeEnum = z.enum(["new", "fulfilled", "handed_over", "cancelled", "all"]);
 
 const listInput = z.object({
   scope: scopeEnum.default("all"),
@@ -51,9 +86,23 @@ const listInput = z.object({
   pageSize: z.number().int().min(10).max(200).default(25),
 });
 
+/**
+ * Each scope is one stage of the physical workflow, and the stages do not
+ * overlap — an order appears in exactly one list at a time:
+ *
+ *   new         → imported, not yet shipped
+ *   fulfilled   → shipped with an AWB, waiting to be scanned into a manifest
+ *   handed_over → scanned into a manifest, or already handed to the courier
+ *   cancelled   → cancelled in the CRM
+ *
+ * `fulfilled` deliberately excludes `manifested`/`scanned`/`completed`: once an
+ * order is scanned it moves out of the "ready to manifest" worklist and into
+ * Handed Over, so neither list ever shows work that is already done.
+ */
 function scopeStatuses(scope: z.infer<typeof scopeEnum>) {
   if (scope === "new") return ["new", "processing", "shipment_created"] as const;
-  if (scope === "fulfilled") return ["fulfilled", "manifested", "scanned", "completed"] as const;
+  if (scope === "fulfilled") return ["fulfilled"] as const;
+  if (scope === "handed_over") return ["manifested", "scanned", "completed"] as const;
   if (scope === "cancelled") return ["cancelled"] as const;
   return null;
 }
@@ -144,8 +193,36 @@ export const orderRouter = router({
       .populate(ORDER_POPULATE)
       .lean();
 
+    const mapped = toApi<OrderRow[]>(rows);
+
+    /*
+     * How many Shopify orders each customer on this page has placed overall,
+     * so the table can flag repeat customers. Counted per (store, customer)
+     * across all their orders — not just the ones on this page — with a single
+     * grouped query rather than one per row.
+     */
+    const keys = mapped
+      .filter((o) => o.shopifyCustomerId)
+      .map((o) => ({ storeId: o.storeId, shopifyCustomerId: o.shopifyCustomerId as string }));
+    if (keys.length) {
+      const counts = await Orders.aggregate<{ _id: { s: number; c: string }; n: number }>([
+        {
+          $match: {
+            $or: keys.map((k) => ({ storeId: k.storeId, shopifyCustomerId: k.shopifyCustomerId })),
+          },
+        },
+        { $group: { _id: { s: "$storeId", c: "$shopifyCustomerId" }, n: { $sum: 1 } } },
+      ]);
+      const byKey = new Map(counts.map((c) => [`${c._id.s}:${c._id.c}`, c.n]));
+      for (const o of mapped) {
+        o.customerOrderCount = o.shopifyCustomerId
+          ? byKey.get(`${o.storeId}:${o.shopifyCustomerId}`) ?? 1
+          : null;
+      }
+    }
+
     return {
-      rows: toApi<OrderRow[]>(rows),
+      rows: mapped,
       total,
       page,
       pageSize: input.pageSize,
@@ -214,19 +291,42 @@ export const orderRouter = router({
     }),
 
   /**
-   * Ship Order → validate → Shiprocket → AWB → courier → Shopify fulfillment
-   * → status update → audit log. On API failure the order stays in place with
-   * the exact error saved for Retry.
+   * Ship Order → validate → create the order at Shiprocket → save the real
+   * Shiprocket ids → audit log.
+   *
+   * The Shiprocket account used is the one attached to **this order's store**
+   * (`order.storeId`), so orders from different Shopify stores ship on
+   * different Shiprocket accounts. There is no global account to fall back to.
+   *
+   * Two Shiprocket calls run in order — `orders/create/adhoc` then
+   * `courier/assign/awb` — and each is skipped when the shipment already
+   * carries its result, so a retry resumes rather than restarting. The order
+   * only reaches `fulfilled` once a real AWB exists; a Shiprocket order with no
+   * AWB stays at `shipment_created`, because calling it fulfilled would claim a
+   * parcel is on its way when no courier has been booked.
+   *
+   * `courierId` is optional: omitted, Shiprocket assigns the courier it
+   * recommends for the route. Use `orders.couriers` to offer a choice.
+   *
+   * On API failure the order stays in place with the exact Shiprocket error
+   * saved to `lastError` for Retry.
    */
   ship: roleProc("admin", "manager", "operations")
-    .input(z.object({ orderId: z.number() }))
+    .input(
+      z.object({
+        orderId: z.number(),
+        courierId: z.string().trim().max(32).optional(),
+      }),
+    )
     .mutation(async ({ ctx, input }) => {
-      const doc = await Orders.findById(input.orderId).populate("store").lean();
+      const doc = await Orders.findById(input.orderId).lean();
       if (!doc) throw new TRPCError({ code: "NOT_FOUND", message: "Order not found" });
-      const order = toApi<Order & { store: { domain: string } }>(doc);
+      const order = toApi<Order>(doc);
       if (order.status === "cancelled") {
         throw new TRPCError({ code: "BAD_REQUEST", message: "Cancelled orders cannot be shipped" });
       }
+      // `shipment_created` is allowed through so a part-built shipment — a
+      // Shiprocket order with no AWB yet — can be resumed by pressing Ship again.
       if (!["new", "processing", "shipment_created"].includes(order.status)) {
         throw new TRPCError({ code: "BAD_REQUEST", message: "This order has already been shipped" });
       }
@@ -241,104 +341,87 @@ export const orderRouter = router({
             .join(", ")}. Add the details in Shopify and sync again, or edit the order.`,
         });
       }
-      const existing = await Shipments.findOne({ orderId: order.id }).lean();
-      const attempt = (existing?.attemptCount ?? 0) + 1;
-      await logActivity({
-        user: ctx.user,
-        orderId: order.id,
-        storeId: order.storeId,
-        module: "shipping",
-        action: attempt === 1 ? "Ship Order clicked" : "Ship Order retried",
-        details: `Calling Shiprocket API (attempt ${attempt})`,
-      });
-
-      const result = simulateShiprocketShipment(order.pincode, attempt);
-      if (!result.ok) {
-        if (existing) {
-          await Shipments.updateOne(
-            { _id: existing._id },
-            { $set: { lastError: result.error, attemptCount: attempt } },
-          );
-        } else {
-          await Shipments.create({
-            orderId: order.id,
-            shiprocketShipmentId: `PENDING-${order.id}`,
-            awb: `PENDING-${order.id}`,
-            courier: "—",
-            shipmentStatus: "created",
-            lastError: result.error,
-            attemptCount: attempt,
+      let result;
+      try {
+        result = await shipOrder(order, ctx.user, { courierId: input.courierId });
+      } catch (e) {
+        // Only `error.message` crosses this boundary, and those messages are
+        // written for operators — no credential, token or Authorization header
+        // ever appears in one, so nothing sensitive can reach the browser.
+        if (e instanceof ShiprocketError) {
+          throw new TRPCError({
+            code: e.code === "not_configured" ? "PRECONDITION_FAILED" : "BAD_REQUEST",
+            message: e.message,
           });
         }
-        await updateOrder(order.id, { status: "shipment_created" });
+        throw e;
+      }
+
+      /*
+       * An AWB means a courier is booked and the parcel is manifest-ready, so
+       * the order becomes `fulfilled`. Without one it stops at
+       * `shipment_created`: the Shiprocket order exists but nothing is moving,
+       * and pressing Ship again resumes at the AWB step.
+       */
+      const next = result.awb ? "fulfilled" : "shipment_created";
+      if (order.status !== next) {
+        await updateOrder(order.id, {
+          status: next,
+          ...(next === "fulfilled" ? { fulfilledAt: new Date() } : {}),
+        });
         await logActivity({
           user: ctx.user,
           orderId: order.id,
           storeId: order.storeId,
-          module: "shipping",
-          action: "Shiprocket API failed",
-          details: result.error,
+          module: "orders",
+          action: "Order status changed",
+          prevValue: order.status,
+          newValue: next,
         });
-        throw new TRPCError({ code: "BAD_REQUEST", message: result.error });
       }
+      return result;
+    }),
 
-      if (existing) {
-        await Shipments.updateOne(
-          { _id: existing._id },
-          {
-            $set: {
-              shiprocketShipmentId: result.shipmentId,
-              shiprocketOrderId: result.shiprocketOrderId,
-              awb: result.awb,
-              courier: result.courier,
-              trackingUrl: result.trackingUrl,
-              labelUrl: result.labelUrl,
-              shipmentStatus: "created",
-              lastError: null,
-              attemptCount: attempt,
-            },
-          },
-        );
-      } else {
-        await Shipments.create({
-          orderId: order.id,
-          shiprocketShipmentId: result.shipmentId,
-          shiprocketOrderId: result.shiprocketOrderId,
-          awb: result.awb,
-          courier: result.courier,
-          trackingUrl: result.trackingUrl,
-          labelUrl: result.labelUrl,
-          attemptCount: attempt,
-        });
-      }
-      await logActivity({
-        user: ctx.user,
-        orderId: order.id,
-        storeId: order.storeId,
-        module: "shipping",
-        action: "Shipment created via Shiprocket",
-        newValue: result.shipmentId,
-        details: `AWB: ${result.awb} · Courier: ${result.courier}`,
-      });
-      await logActivity({
-        user: ctx.user,
-        orderId: order.id,
-        storeId: order.storeId,
-        module: "shipping",
-        action: "Shopify fulfillment created",
-        details: `Fulfillment synced to ${order.store.domain}`,
-      });
-      await updateOrder(order.id, { status: "fulfilled", fulfilledAt: new Date() });
-      await logActivity({
-        user: ctx.user,
-        orderId: order.id,
-        storeId: order.storeId,
-        module: "orders",
-        action: "Order status changed",
-        prevValue: order.status,
-        newValue: "fulfilled",
-      });
-      return { ok: true, awb: result.awb, courier: result.courier, trackingUrl: result.trackingUrl };
+  /**
+   * Couriers that will carry this order, with Shiprocket's quoted rates and
+   * ETAs, so an operator can choose one before shipping. Read-only — this
+   * quotes couriers, it does not book one.
+   */
+  couriers: authedProc.input(z.object({ orderId: z.number() })).query(async ({ input }) => {
+    const order = await loadOrder(input.orderId);
+    return runShiprocket(() => serviceableCouriers(order));
+  }),
+
+  /**
+   * Shipping label PDF. Generated once and then served from the stored URL,
+   * unless `force` re-fetches it.
+   */
+  label: roleProc("admin", "manager", "operations")
+    .input(z.object({ orderId: z.number(), force: z.boolean().default(false) }))
+    .mutation(async ({ ctx, input }) => {
+      const order = await loadOrder(input.orderId);
+      const url = await runShiprocket(() => fetchLabel(order, ctx.user, input.force));
+      return { ok: true as const, url };
+    }),
+
+  /** Tax invoice PDF. Cached the same way as the label. */
+  invoice: roleProc("admin", "manager", "operations")
+    .input(z.object({ orderId: z.number(), force: z.boolean().default(false) }))
+    .mutation(async ({ ctx, input }) => {
+      const order = await loadOrder(input.orderId);
+      const url = await runShiprocket(() => fetchInvoice(order, ctx.user, input.force));
+      return { ok: true as const, url };
+    }),
+
+  /**
+   * Live courier tracking. A mutation rather than a query because it writes the
+   * courier's status back onto the shipment.
+   */
+  track: roleProc("admin", "manager", "operations")
+    .input(z.object({ orderId: z.number() }))
+    .mutation(async ({ input }) => {
+      const order = await loadOrder(input.orderId);
+      return runShiprocket(() => refreshTracking(order));
     }),
 
   /**

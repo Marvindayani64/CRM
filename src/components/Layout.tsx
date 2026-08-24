@@ -1,17 +1,18 @@
 import { NavLink, Outlet, useNavigate } from "react-router";
 import {
-  LayoutDashboard, PackagePlus, PackageCheck, ScanBarcode, XCircle,
+  LayoutDashboard, PackagePlus, PackageCheck, Truck, ScanBarcode, XCircle,
   Store, Users, BarChart3, UserCog, ScrollText, Settings, LogOut, ShoppingBag,
 } from "lucide-react";
 import { useAuth } from "@/lib/auth";
 import { can, ROLE_META, type Permission } from "@/lib/permissions";
 import { cn } from "@/lib/utils";
 
-const NAV: Array<{ to: string; label: string; icon: typeof LayoutDashboard; perm?: Permission }> = [
+const NAV: Array<{ to: string; label: string; icon: typeof LayoutDashboard; perm?: Permission; end?: boolean }> = [
   { to: "/", label: "Dashboard", icon: LayoutDashboard },
   { to: "/orders/new", label: "New Orders", icon: PackagePlus },
-  { to: "/orders/fulfilled", label: "Fulfilled Orders", icon: PackageCheck },
+  { to: "/orders/fulfilled", label: "Ready to Manifest", icon: PackageCheck },
   { to: "/manifest", label: "Manifest", icon: ScanBarcode, perm: "manageManifests" },
+  { to: "/orders/handed-over", label: "Handed Over", icon: Truck },
   { to: "/orders/cancelled", label: "Cancelled Orders", icon: XCircle },
   { to: "/stores", label: "Shopify Stores", icon: Store },
   { to: "/customers", label: "Customers", icon: Users },
@@ -56,7 +57,7 @@ export default function Layout() {
             <NavLink
               key={n.to}
               to={n.to}
-              end={n.to === "/"}
+              end={n.end ?? n.to === "/"}
               className={({ isActive }) =>
                 cn(
                   "flex items-center gap-3 rounded-lg px-3 py-2 text-[13px] font-medium transition-colors",

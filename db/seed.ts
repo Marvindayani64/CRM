@@ -1,4 +1,5 @@
 import { connectMongo, disconnectMongo } from "../api/queries/connection";
+import { env } from "../api/lib/env";
 import {
   ActivityLogs,
   Comments,
@@ -39,7 +40,7 @@ async function seed() {
       existing.set({ name: u.name });
       await existing.save();
     } else {
-      await Users.create({ ...u, passwordHash: hashPassword("password123"), lastLoginAt: daysAgo(0, 8) });
+      await Users.create({ ...u, passwordHash: hashPassword(env.seedPassword), lastLoginAt: daysAgo(0, 8) });
     }
   }
   const allUsers = await Users.find().lean();
@@ -185,8 +186,11 @@ async function seed() {
           shiprocketOrderId: `SR-${10_000_000 + seq * 91}`,
           awb,
           courier,
-          trackingUrl: `https://shiprocket.co/tracking/${awb}`,
-          labelUrl: `https://shiprocket.co/labels/${80_000_000 + seq * 137}.pdf`,
+          // Deliberately null: a fabricated shiprocket.co URL renders as a
+          // Track/Label link in the drawer that goes nowhere. Real URLs only
+          // ever come from Shiprocket.
+          trackingUrl: null,
+          labelUrl: null,
           shipmentStatus: status === "completed" ? pick(["in_transit", "out_for_delivery", "delivered"] as const) : "created",
           attemptCount: 1,
           createdAt: shipAt,

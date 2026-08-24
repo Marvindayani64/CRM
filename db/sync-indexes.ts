@@ -7,6 +7,7 @@ import {
   OrderItems,
   Orders,
   Shipments,
+  ShiprocketIntegrations,
   Stores,
   Users,
 } from "./models";
@@ -25,6 +26,7 @@ const MODELS = [
   Orders,
   OrderItems,
   Shipments,
+  ShiprocketIntegrations,
   Manifests,
   ManifestItems,
   Comments,

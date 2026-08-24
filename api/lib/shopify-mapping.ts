@@ -137,6 +137,8 @@ export type MappedOrder = {
   shopifyGid: string;
   /** The numeric legacy id, kept for display and search. */
   shopifyOrderId: string;
+  /** Shopify customer GID — the grouping key for repeat customers. */
+  shopifyCustomerId: string | null;
   orderNumber: string;
   customerName: string;
   customerPhone: string;
@@ -152,6 +154,8 @@ export type MappedOrder = {
   paymentStatus: PaymentStatus;
   refundStatus: RefundStatus;
   totalAmount: number;
+  currencyCode: string | null;
+  shopifyFulfillmentStatus: string | null;
   cancelReason: string | null;
   cancelledAt: Date | null;
   fulfilledAt: Date | null;
@@ -196,6 +200,7 @@ export function mapOrder(node: ShopifyOrderNode): MappedOrder {
   const mapped = {
     shopifyGid: node.id,
     shopifyOrderId: gidToId(node.id),
+    shopifyCustomerId: node.customer?.id ?? null,
     orderNumber: clamp(node.name, 32, gidToId(node.id)),
     customerName: clamp(customerName, 255),
     customerPhone: clamp(phone, 32),
@@ -213,6 +218,8 @@ export function mapOrder(node: ShopifyOrderNode): MappedOrder {
     paymentStatus: mapPaymentStatus(node),
     refundStatus: mapRefundStatus(node),
     totalAmount: money(node.totalPriceSet?.shopMoney?.amount),
+    currencyCode: clamp(node.currencyCode ?? node.totalPriceSet?.shopMoney?.currencyCode, 8) || null,
+    shopifyFulfillmentStatus: clamp(node.displayFulfillmentStatus, 32) || null,
     cancelReason: node.cancelReason ? clamp(node.cancelReason, 255) : null,
     cancelledAt: parseDate(node.cancelledAt),
     fulfilledAt: node.displayFulfillmentStatus === "FULFILLED" ? parseDate(node.updatedAt) : null,
