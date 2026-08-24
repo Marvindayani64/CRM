@@ -6,6 +6,7 @@ import Login from "@/pages/Login";
 import Dashboard from "@/pages/Dashboard";
 import NewOrders from "@/pages/NewOrders";
 import FulfilledOrders from "@/pages/FulfilledOrders";
+import HandedOver from "@/pages/HandedOver";
 import CancelledOrders from "@/pages/CancelledOrders";
 import Manifest from "@/pages/Manifest";
 import Stores from "@/pages/Stores";
@@ -45,6 +46,7 @@ export default function App() {
           <Route path="/" element={<Dashboard />} />
           <Route path="/orders/new" element={<NewOrders />} />
           <Route path="/orders/fulfilled" element={<FulfilledOrders />} />
+          <Route path="/orders/handed-over" element={<HandedOver />} />
           <Route path="/orders/cancelled" element={<CancelledOrders />} />
           <Route path="/manifest" element={<Manifest />} />
           <Route path="/manifest/:id" element={<Manifest />} />

@@ -16,6 +16,8 @@ import type { ManifestDetail, ManifestItemRow, ManifestSummary, OrderRow } from 
 import type { Manifest, ManifestItem } from "@db/schema";
 import { logActivity } from "../helpers";
 import { COURIERS } from "../simulate";
+import { ShiprocketError } from "../lib/shiprocket";
+import { generateManifestFor } from "../queries/shiprocketShipping";
 
 /**
  * Orders that are shipped with `courier` and still waiting to be manifested.
@@ -31,7 +33,20 @@ async function pendingForCourier(courier: string): Promise<number> {
 }
 
 export const manifestRouter = router({
-  couriers: authedProc.query(() => COURIERS),
+  /**
+   * Couriers to open a manifest for.
+   *
+   * These are the couriers Shiprocket has actually assigned to shipments, not a
+   * fixed list — a manifest must name the same courier as the orders scanned
+   * into it, and `scan` rejects a mismatch. The static `COURIERS` list is only
+   * a fallback for a fresh database with no shipments yet, so the dropdown is
+   * never empty.
+   */
+  couriers: authedProc.query(async () => {
+    const assigned = await Shipments.distinct("courier", { courier: { $ne: null } });
+    const names = assigned.filter((c): c is string => Boolean(c && c.trim())).sort();
+    return names.length ? names : COURIERS;
+  }),
 
   list: authedProc.query(async () => {
     const all = await Manifests.find().sort({ createdAt: -1 }).limit(50).lean();
@@ -128,10 +143,12 @@ export const manifestRouter = router({
         throw new TRPCError({ code: "NOT_FOUND", message: "Order not found" });
       }
       const order = toApi<OrderRow>(doc);
-      if (!order.shipment || order.shipment.awb.startsWith("PENDING")) {
+      // No AWB means no parcel: either Ship was never pressed, or the
+      // Shiprocket order exists but no courier has been assigned to it yet.
+      if (!order.shipment?.awb) {
         throw new TRPCError({
           code: "BAD_REQUEST",
-          message: `Order ${order.orderNumber} has not been shipped yet — ship it first`,
+          message: `Order ${order.orderNumber} has no AWB yet — ship it first`,
         });
       }
       if (order.status === "cancelled") {
@@ -172,7 +189,7 @@ export const manifestRouter = router({
       if (order.shipment.courier !== manifest.courier) {
         throw new TRPCError({
           code: "BAD_REQUEST",
-          message: `Courier mismatch — this order ships via ${order.shipment.courier}, manifest is for ${manifest.courier}`,
+          message: `Courier mismatch — this order ships via ${order.shipment.courier ?? "an unassigned courier"}, manifest is for ${manifest.courier}`,
         });
       }
       await ManifestItems.create({
@@ -206,12 +223,41 @@ export const manifestRouter = router({
     .mutation(async ({ ctx, input }) => {
       const manifest = await Manifests.findById(input.id).populate("items").lean();
       if (!manifest) throw new TRPCError({ code: "NOT_FOUND", message: "Manifest not found" });
-      await Manifests.updateOne(
-        { _id: manifest._id },
-        { $set: { status: "closed", closedAt: new Date() } },
-      );
+      if (manifest.status === "closed") {
+        throw new TRPCError({ code: "BAD_REQUEST", message: "This manifest is already closed" });
+      }
       const items = ((manifest as WithRelations<typeof manifest>).items ?? []) as Array<{ orderId: number }>;
       const ids = items.map((i) => i.orderId);
+
+      /*
+       * Ask Shiprocket for the real manifest document *before* closing anything.
+       * A manifest closed without paperwork is a handover with nothing to hand
+       * over, so a failure here leaves it open to retry.
+       *
+       * `generateManifestFor` groups the shipments by store and calls each
+       * store's own Shiprocket account, so a manifest spanning two stores comes
+       * back with two documents.
+       */
+      let documents: Awaited<ReturnType<typeof generateManifestFor>>["documents"] = [];
+      let skipped = 0;
+      if (ids.length) {
+        try {
+          const generated = await generateManifestFor(ids);
+          documents = generated.documents;
+          skipped = generated.skipped;
+        } catch (e) {
+          if (e instanceof ShiprocketError) {
+            throw new TRPCError({ code: "BAD_REQUEST", message: e.message });
+          }
+          throw e;
+        }
+      }
+
+      await Manifests.updateOne(
+        { _id: manifest._id },
+        { $set: { status: "closed", closedAt: new Date(), manifestDocuments: documents } },
+      );
+
       if (ids.length) {
         await updateOrders(ids, { status: "completed" });
         for (const item of items) {
@@ -231,8 +277,12 @@ export const manifestRouter = router({
         module: "manifest",
         action: "Manifest closed",
         newValue: manifest.manifestNumber,
-        details: `${ids.length} order(s) handed over to ${manifest.courier}`,
+        details:
+          `${ids.length} order(s) handed over to ${manifest.courier} · ` +
+          `${documents.length} Shiprocket manifest document(s)` +
+          // Never silently drop orders from the paperwork.
+          (skipped ? ` · ${skipped} order(s) had no Shiprocket shipment and are not on it` : ""),
       });
-      return { ok: true };
+      return { ok: true as const, documents, skipped };
     }),
 });

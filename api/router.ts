@@ -3,6 +3,8 @@ import { authRouter } from "./routers/authRouter";
 import { storeRouter } from "./routers/storeRouter";
 import { orderRouter } from "./routers/orderRouter";
 import { manifestRouter } from "./routers/manifestRouter";
+import { recurringRouter } from "./routers/recurringRouter";
+import { shiprocketRouter } from "./routers/shiprocketRouter";
 import {
   commentRouter,
   userRouter,
@@ -18,6 +20,9 @@ export const appRouter = createRouter({
   stores: storeRouter,
   orders: orderRouter,
   manifests: manifestRouter,
+  /** Per-store Shiprocket account configuration. */
+  shiprocket: shiprocketRouter,
+  recurring: recurringRouter,
   comments: commentRouter,
   users: userRouter,
   logs: logRouter,

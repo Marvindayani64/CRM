@@ -9,6 +9,7 @@ import type {
   OrderDoc,
   OrderItemDoc,
   ShipmentDoc,
+  ShiprocketIntegrationDoc,
   StoreDoc,
   UserDoc,
 } from "./schema";
@@ -20,6 +21,7 @@ import {
   orderItemSchema,
   orderSchema,
   shipmentSchema,
+  shiprocketIntegrationSchema,
   storeSchema,
   userSchema,
 } from "./schema";
@@ -84,6 +86,11 @@ export const Stores = model<StoreDoc>("Store", storeSchema, "stores");
 export const Orders = model<OrderDoc>("Order", orderSchema, "orders");
 export const OrderItems = model<OrderItemDoc>("OrderItem", orderItemSchema, "order_items");
 export const Shipments = model<ShipmentDoc>("Shipment", shipmentSchema, "shipments");
+export const ShiprocketIntegrations = model<ShiprocketIntegrationDoc>(
+  "ShiprocketIntegration",
+  shiprocketIntegrationSchema,
+  "shiprocket_integrations",
+);
 export const Manifests = model<ManifestDoc>("Manifest", manifestSchema, "manifests");
 export const ManifestItems = model<ManifestItemDoc>("ManifestItem", manifestItemSchema, "manifest_items");
 export const Comments = model<CommentDoc>("Comment", commentSchema, "comments");

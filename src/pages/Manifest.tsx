@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { useNavigate, useParams } from "react-router";
 import {
   ScanBarcode, Plus, Loader2, CheckCircle2, AlertTriangle, XCircle,
-  Lock, Camera, CameraOff, ArrowLeft, Package,
+  Lock, Camera, CameraOff, ArrowLeft, Package, ExternalLink,
 } from "lucide-react";
 import { toast } from "sonner";
 import { trpc } from "@/providers/trpc";
@@ -186,7 +186,17 @@ function ManifestDetail({ id }: { id: number }) {
     },
   });
   const close = trpc.manifests.close.useMutation({
-    onSuccess: () => { toast.success("Manifest closed — orders marked completed"); utils.manifests.invalidate(); detail.refetch(); },
+    onSuccess: (r) => {
+      toast.success("Manifest closed — orders marked completed", {
+        description:
+          r.documents.length === 0
+            ? "No Shiprocket manifest document was produced."
+            : `${r.documents.length} Shiprocket manifest document(s) generated` +
+              (r.skipped ? ` · ${r.skipped} order(s) not on it` : ""),
+      });
+      utils.manifests.invalidate();
+      detail.refetch();
+    },
     onError: (e) => toast.error(e.message),
   });
 
@@ -220,6 +230,32 @@ function ManifestDetail({ id }: { id: number }) {
             )}
           </PageHeader>
 
+          {/*
+            Real Shiprocket manifest PDFs — one per store's account.
+
+            `?? []` is load-bearing: manifests created before this field existed
+            have no `manifestDocuments` at all (a Mongoose default only applies
+            on write), and reading `.length` off undefined crashes the whole
+            page render.
+          */}
+          {(m.manifestDocuments ?? []).length > 0 && (
+            <div className="mb-4 flex flex-wrap items-center gap-3 rounded-xl border border-slate-200 bg-white px-4 py-3 text-xs">
+              <span className="font-medium text-slate-500">Shiprocket manifest:</span>
+              {(m.manifestDocuments ?? []).map((d, i) => (
+                <a
+                  key={d.url}
+                  href={d.url}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="inline-flex items-center gap-1 font-medium text-indigo-600 hover:underline"
+                >
+                  {(m.manifestDocuments ?? []).length > 1 ? `Document ${i + 1}` : "Open PDF"}
+                  <ExternalLink className="h-3 w-3" />
+                </a>
+              ))}
+            </div>
+          )}
+
           <div className="grid gap-4 lg:grid-cols-5">
             {/* Scanner panel */}
             <div className="space-y-4 lg:col-span-2">
@@ -231,7 +267,21 @@ function ManifestDetail({ id }: { id: number }) {
                   ref={inputRef}
                   value={code}
                   onChange={(e) => setCode(e.target.value)}
-                  onKeyDown={(e) => e.key === "Enter" && doScan(code)}
+                  /*
+                   * Read the value straight off the input, not from React state.
+                   *
+                   * A keyboard-wedge scanner types the whole code and the Enter
+                   * key within a few milliseconds. React batches state updates,
+                   * so the last character's `onChange` can still be pending when
+                   * this Enter handler runs — `code` would then be one character
+                   * short and the scan would fail as "order not found". The DOM
+                   * value is always current.
+                   */
+                  onKeyDown={(e) => {
+                    if (e.key !== "Enter") return;
+                    e.preventDefault();
+                    doScan(e.currentTarget.value);
+                  }}
                   placeholder={m.status === "closed" ? "Manifest closed" : "Scan barcode or type order # / AWB, press Enter"}
                   disabled={m.status === "closed"}
                   className="mt-3 h-14 border-2 border-dashed border-indigo-300 text-center font-mono text-lg tracking-wide focus-visible:ring-indigo-400"

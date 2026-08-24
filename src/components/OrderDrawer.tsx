@@ -13,7 +13,7 @@ import {
   AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle,
 } from "@/components/ui/alert-dialog";
 import {
-  Truck, Loader2, ExternalLink, Pin, Reply, AlertTriangle, Ban,
+  Truck, Loader2, Pin, Reply, AlertTriangle, Ban, Repeat,
   MapPin, CreditCard, Package, Activity, MessageSquare, CheckCircle2, RefreshCw,
 } from "lucide-react";
 import { toast } from "sonner";
@@ -23,6 +23,8 @@ import { can } from "@/lib/permissions";
 import { fmtDateTime, fmtTime, fmtDate, inr, STATUS_META, SHIPMENT_STATUS_LABEL, type OrderStatusKey } from "@/lib/format";
 import { StatusBadge, PaymentBadge, StoreChip, MiniBadge } from "@/components/Shared";
 import { Avatar } from "@/components/Layout";
+import { CourierPicker } from "@/components/CourierPicker";
+import { ShipmentDocuments } from "@/components/ShipmentDocuments";
 import { cn } from "@/lib/utils";
 
 function Field({ label, value }: { label: string; value: React.ReactNode }) {
@@ -47,6 +49,8 @@ export default function OrderDrawer({
   const [important, setImportant] = useState(false);
   const [replyTo, setReplyTo] = useState<number | null>(null);
   const [cancelOpen, setCancelOpen] = useState(false);
+  /** Undefined means "let Shiprocket choose" — see CourierPicker. */
+  const [courierId, setCourierId] = useState<string | undefined>(undefined);
   const [cancelReason, setCancelReason] = useState("");
   const [cancelNote, setCancelNote] = useState("");
 
@@ -64,7 +68,18 @@ export default function OrderDrawer({
 
   const ship = trpc.orders.ship.useMutation({
     onSuccess: (r) => {
-      toast.success(`Shipment created — AWB ${r.awb} (${r.courier})`);
+      // An AWB means a courier is booked; without one the order was created at
+      // Shiprocket but nothing is moving yet.
+      if (r.awb) {
+        toast.success(
+          r.alreadyShipped ? `Already shipped — AWB ${r.awb}` : `Shipped — AWB ${r.awb}`,
+          { description: r.courier ?? undefined },
+        );
+      } else {
+        toast.warning(`Sent to Shiprocket — order ${r.shiprocketOrderId}`, {
+          description: "No AWB assigned yet. Press Ship again to retry.",
+        });
+      }
       invalidate();
     },
     onError: (e) => {
@@ -118,7 +133,25 @@ export default function OrderDrawer({
   });
 
   const o = detail.data;
+  const detailStoreId = o?.storeId;
+  const detailCustomerId = o?.shopifyCustomerId ?? null;
+
+  /**
+   * Every Shopify order this customer has placed at this store. Enabled only
+   * when the order carries a Shopify customer id — that id is the only safe way
+   * to group a person's orders.
+   */
+  const history = trpc.recurring.byCustomer.useQuery(
+    {
+      storeId: detailStoreId ?? 0,
+      shopifyCustomerId: detailCustomerId ?? "",
+    },
+    { enabled: detailStoreId !== undefined && !!detailCustomerId },
+  );
+
   const shippable = o && ["new", "processing", "shipment_created"].includes(o.status);
+  /** Labels, invoices and tracking are shipping actions, same permission. */
+  const canShip = Boolean(user && can(user.role, "shipOrders"));
   // Mirrors the server-side gate in orders.ship — the button is disabled for the
   // same reason the API would refuse.
   const missingShipping = o
@@ -172,11 +205,20 @@ export default function OrderDrawer({
                         ? `Missing ${missingShipping.join(", ")}`
                         : undefined
                     }
-                    onClick={() => ship.mutate({ orderId: o.id })}
+                    onClick={() => ship.mutate({ orderId: o.id, courierId })}
                   >
                     {ship.isPending ? <Loader2 className="mr-1.5 h-4 w-4 animate-spin" /> : <Truck className="mr-1.5 h-4 w-4" />}
                     {o.shipment?.lastError ? "Retry Ship Order" : "Ship Order"}
                   </Button>
+                )}
+                {/* Optional — left alone, Shiprocket picks the courier. */}
+                {shippable && user && can(user.role, "shipOrders") && missingShipping.length === 0 && (
+                  <CourierPicker
+                    orderId={o.id}
+                    value={courierId}
+                    onChange={setCourierId}
+                    disabled={ship.isPending}
+                  />
                 )}
                 {user && can(user.role, "cancelOrders") && !["cancelled", "manifested", "scanned", "completed"].includes(o.status) && (
                   <Button size="sm" variant="outline" className="text-red-600" onClick={() => setCancelOpen(true)}>
@@ -208,33 +250,41 @@ export default function OrderDrawer({
             </SheetHeader>
 
             {/* Shipment */}
-            {o.shipment?.id && !o.shipment.awb.startsWith("PENDING") && (
+            {o.shipment?.id && o.shipment.shiprocketOrderId && (
               <section className="rounded-xl border border-slate-200 p-4">
                 <h3 className="mb-3 flex items-center gap-2 text-sm font-semibold">
                   <Truck className="h-4 w-4 text-indigo-600" /> Shipment
                   {o.status === "fulfilled" && <MiniBadge tone="ok" label="Shopify fulfillment complete" />}
                 </h3>
                 <div className="grid grid-cols-2 gap-3 sm:grid-cols-3">
+                  <Field label="Shiprocket Order ID" value={o.shipment.shiprocketOrderId} />
                   <Field label="Shiprocket Shipment ID" value={o.shipment.shiprocketShipmentId} />
-                  <Field label="AWB" value={<span className="font-mono">{o.shipment.awb}</span>} />
-                  <Field label="Courier" value={o.shipment.courier} />
+                  {/* Both stay blank until an AWB is assigned — never faked. */}
+                  <Field
+                    label="AWB"
+                    value={<span className="font-mono">{o.shipment.awb ?? "Awaiting AWB"}</span>}
+                  />
+                  <Field label="Courier" value={o.shipment.courier ?? "Not assigned"} />
                   <Field label="Shipment Status" value={SHIPMENT_STATUS_LABEL[o.shipment.shipmentStatus]} />
+                  <Field
+                    label="Pickup"
+                    value={
+                      o.shipment.pickupStatus === "scheduled"
+                        ? o.shipment.pickupScheduledDate ?? "Scheduled"
+                        : "Not requested"
+                    }
+                  />
+                  <Field label="Expected delivery" value={o.shipment.expectedDelivery ?? "—"} />
                   <Field label="Fulfilled At" value={fmtDateTime(o.fulfilledAt)} />
-                  <div className="flex items-end gap-2">
-                    {o.shipment.trackingUrl && (
-                      <a href={o.shipment.trackingUrl} target="_blank" rel="noreferrer"
-                        className="inline-flex items-center gap-1 text-xs font-medium text-indigo-600 hover:underline">
-                        Track <ExternalLink className="h-3 w-3" />
-                      </a>
-                    )}
-                    {o.shipment.labelUrl && (
-                      <a href={o.shipment.labelUrl} target="_blank" rel="noreferrer"
-                        className="inline-flex items-center gap-1 text-xs font-medium text-indigo-600 hover:underline">
-                        Label <ExternalLink className="h-3 w-3" />
-                      </a>
-                    )}
-                  </div>
                 </div>
+
+                {o.shipment.pickupTokenNumber && (
+                  <p className="mt-2 text-[11px] text-slate-400">
+                    Pickup reference {o.shipment.pickupTokenNumber}
+                  </p>
+                )}
+
+                <ShipmentDocuments shipment={o.shipment} orderId={o.id} canAct={canShip} />
               </section>
             )}
 
@@ -374,6 +424,53 @@ export default function OrderDrawer({
                 </div>
               )}
             </section>
+
+            {/* Customer's other Shopify orders */}
+            {detailCustomerId && (history.data?.orders.length ?? 0) > 1 && (
+              <section className="rounded-xl border border-slate-200 p-4">
+                <h3 className="mb-1 flex items-center gap-1.5 text-sm font-semibold">
+                  <Repeat className="h-4 w-4 text-emerald-600" /> Recurring customer
+                </h3>
+                <p className="mb-3 text-[11px] text-slate-500">
+                  {history.data!.customer.customerName || "This customer"} has placed{" "}
+                  <strong>{history.data!.customer.totalOrders}</strong> Shopify orders at{" "}
+                  {history.data!.customer.storeName} worth{" "}
+                  <strong>{inr(history.data!.customer.totalOrderValue)}</strong> ·{" "}
+                  {fmtDate(history.data!.customer.firstOrderDate)} –{" "}
+                  {fmtDate(history.data!.customer.lastOrderDate)}
+                </p>
+                <div className="space-y-1.5">
+                  {history.data!.orders.map((h) => (
+                    <div
+                      key={h.id}
+                      className={cn(
+                        "flex flex-wrap items-center justify-between gap-2 rounded-lg border px-3 py-2 text-[12px]",
+                        h.id === o.id ? "border-indigo-200 bg-indigo-50" : "border-slate-200",
+                      )}
+                    >
+                      <span className="flex items-center gap-2">
+                        <span className="font-mono font-semibold">{h.orderNumber}</span>
+                        {h.id === o.id && (
+                          <span className="text-[10px] font-semibold uppercase text-indigo-600">
+                            this order
+                          </span>
+                        )}
+                        <span className="text-slate-400">{fmtDate(h.orderDate)}</span>
+                      </span>
+                      <span className="flex items-center gap-2">
+                        <span className="text-slate-500">
+                          {h.items.reduce((n, it) => n + it.quantity, 0)} item(s)
+                        </span>
+                        <span className="rounded border border-slate-200 bg-slate-50 px-1.5 py-0.5 text-[10px] uppercase text-slate-600">
+                          {h.fulfillmentStatus.replace(/_/g, " ")}
+                        </span>
+                        <span className="font-semibold">{inr(h.totalAmount)}</span>
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              </section>
+            )}
 
             {/* Activity log */}
             <section className="rounded-xl border border-slate-200 p-4">
